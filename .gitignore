@@ -1,0 +1,11 @@
+node_modules/
+.next/
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+coverage/
+1797832421911-twiggy_genie_v1.zip
+*.tsbuildinfo
