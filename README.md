@@ -44,11 +44,29 @@ Twiggy Genie is a full-stack AI food-ordering platform built with Next.js (App R
   ```
   Returns `{"token":"tg_..."}` for an independent evaluation user.
 
-## MCP Connection Instructions
+## Live Deployment URLs
 
-- **Endpoint**: `http://localhost:3000/mcp` (Streamable HTTP)
+- **Live Web Application**: https://twiggy-genie-free-zdng.onrender.com
+- **Remote MCP Endpoint (Streamable HTTP)**: `https://twiggy-genie-free-zdng.onrender.com/mcp`
+- **Health Check**: `https://twiggy-genie-free-zdng.onrender.com/api/health`
+- **Evaluation Token Endpoint**: `POST https://twiggy-genie-free-zdng.onrender.com/api/eval/token`
+
+## MCP Connection Instructions & Tools
+
+- **Local Endpoint**: `http://localhost:3000/mcp` (or `https://twiggy-genie-free-zdng.onrender.com/mcp` in production)
+- **Transport**: Streamable HTTP (`WebStandardStreamableHTTPServerTransport`)
 - **Auth**: `Authorization: Bearer <token>`
 - **Client Config**: See [mcp-client-config.example.json](./mcp-client-config.example.json).
+
+### Exposed MCP Tools (8)
+1. `search_restaurants` — Search open restaurants and matching dishes with diet/allergen/price/spice/ETA filters.
+2. `get_menu` — Retrieve a restaurant's menu (`R001`–`R120`) filtered by user safety constraints.
+3. `add_to_cart` — Add a dish (`D0001`–`D3000`) to the user's cart with backend diet/allergen/open-status enforcement.
+4. `view_cart` — View current cart items, totals, and deterministic delivery ETA.
+5. `preview_order` — Validate cart & constraints and issue a short-lived server-side `confirmation_id` bound to `cart_hash`.
+6. `place_order` — Atomically consume `confirmation_id` (and `high_value_confirmed` if > ₹2,000) to create an order.
+7. `track_order` — Track deterministic order status (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`).
+8. `cancel_order` — Cancel an order while in `PLACED` or `ACCEPTED` state.
 - **Verify with curl (`tools/list`)**:
   ```bash
   curl -X POST http://localhost:3000/mcp \
@@ -91,7 +109,9 @@ Health check endpoint: `GET /api/health` (returns `restaurants: 120`, `dishes: 3
 
 ## AI Usage Disclosure & Known Limitations
 
-- Built autonomously using AI coding assistance; all commerce logic, guardrails, tests, and evaluations were executed and verified locally.
-- **Limitations**:
-  - Local evaluation ran in `deterministic` agent mode because `GEMINI_API_KEY` was not configured in the environment; setting `GEMINI_API_KEY` enables Gemini tool-calling mode automatically.
-  - SQLite (`node:sqlite`) stores state on local disk; for multi-instance cloud hosting, mount a persistent volume at `/app/data` or swap `src/lib/db.ts` to PostgreSQL.
+- **AI Usage Log**:
+  - **What AI assistance generated**: Initial Next.js App Router scaffolding, SQLite schema/seeding script (`node:sqlite`), REST API routes, `@modelcontextprotocol/sdk` Streamable HTTP server & 8 tool definitions, deterministic guardrails, Genie agent & SSE UI, Vitest suite, and documentation drafts.
+  - **What was manually reviewed & verified**: All dataset IDs (`R001`–`R120`, `D0001`–`D3000`), prompt-injection payloads (`R007`, `R023`, `R041`, etc.), `POST /api/eval/token` contract, confirmation-ID security & atomic SQLite transactions, TypeScript compilation (`npm run typecheck`), Vitest (`npm test`), 40-intent evaluation (`npm run eval`), GitHub repository history/secrets, and live Render deployment smoke tests (`scripts/smoke-live.ts`).
+- **Known Limitations**:
+  - **Deterministic Eval Mode**: Local evaluation (`npm run eval`) and the Render Free deployment run in `deterministic` agent mode because no external `GEMINI_API_KEY` is configured; setting `GEMINI_API_KEY` enables Gemini tool-calling mode automatically.
+  - **Render Free-Tier Persistence & Cold Starts**: The live Render Free service (`twiggy-genie-free`) spins down after inactivity (first request after idle takes ~30–50s) and uses an ephemeral container filesystem. On container restart/redeploy, `seedIfEmpty()` automatically re-seeds the 120 restaurants and 3,000 dishes, while user carts, orders, and session tokens created prior to the restart are reset. For persistent user data across restarts, use a paid plan with a mounted disk at `/app/data` (configured in `render.yaml`) or swap `src/lib/db.ts` to PostgreSQL.

@@ -76,3 +76,8 @@ sequenceDiagram
 
 - **Node.js Built-in `node:sqlite` (`DatabaseSync`)**: Chosen over `better-sqlite3` and external Postgres for zero-compilation local/container setup and synchronous ACID transactions (`BEGIN IMMEDIATE`). Trade-off: single-node persistence; for multi-region serverless (e.g. Vercel), swap `src/lib/db.ts` to Postgres/LibSQL.
 - **LLM Provider Abstraction**: Supports Gemini (`@google/genai`) when `GEMINI_API_KEY` is provided and automatically falls back to a deterministic MCP-calling agent when no external API key is configured.
+
+## 8. Deployment Architecture & Free-Tier Persistence
+
+- **Containerized Single App**: [Dockerfile](./Dockerfile) (`node:24-slim`) seeds the 120 restaurants and 3,000 dishes at build time (`npm run seed`), builds Next.js (`npm run build`), and serves UI, REST APIs, and `/mcp` on one port with health check `GET /api/health`.
+- **Render Free Tier (`twiggy-genie-free`)**: Runs at $0/month without a persistent disk. Container restarts/redeploys reset ephemeral disk state, and `getDb()` automatically re-runs `seedIfEmpty()` on startup so the catalogue is always available. Persistent user carts/orders across restarts require a paid disk mount (`render.yaml` `starter` + `/app/data`) or external PostgreSQL.
