@@ -4,25 +4,34 @@
 
 ```mermaid
 flowchart LR
-  User["Web User / Browser"] --> UI["Next.js App Router UI"]
+  User["Web User (Browser)"] -->|"HTTPS"| UI["Next.js App Router UI"]
   Ext["External MCP Client (Inspector / Claude / Cursor)"] -->|"Streamable HTTP + Bearer"| MCP["/mcp Route Handler"]
-  UI -->|"SSE Stream (/api/chat)"| Agent["Genie AI Agent"]
+  UI -->|"SSE Stream (/api/chat)"| Agent["Genie Agent (src/lib/agent.ts)"]
+  Agent -->|"REST + thoughtSignature"| Gemini["Google Gemini API (gemini-3.5-flash-lite)"]
+  Agent -->|"Fallback when no key"| Det["Deterministic MCP Agent"]
   Agent -->|"InMemoryTransport (MCP)"| MCPServer["createTwiggyMcpServer(user)"]
-  MCP --> MCPServer
+  MCP -->|"WebStandardStreamableHTTPServerTransport"| MCPServer
   MCPServer --> Commerce["Commerce & Guardrails Engine"]
-  UI -->|"REST (/api/cart, /api/orders)"| Commerce
+  UI -->|"REST (/api/cart, /api/orders, /api/auth)"| Commerce
   Commerce --> DB[("SQLite (node:sqlite)")]
 ```
 
-## 2. Request & Authentication Flow
+## 2. Gemini Tool-Calling & Multi-Turn Context Flow
 
-1. **Standard Users**: Register (`POST /api/auth/register`) or log in (`POST /api/auth/login`) to receive an opaque Bearer session token (`tg_...`) stored in the `sessions` table.
-2. **Evaluation Users**: `POST /api/eval/token` accepts `{ diet, allergens, city, budget }`, creates a fresh isolated user + default city coordinates in `addresses` + session token, and returns `{ token }`.
-3. **Token Binding**: Every REST endpoint, `/api/chat`, and `/mcp` extracts `Authorization: Bearer <token>`, resolves the `UserProfile` server-side, and binds all queries/mutations to `user.id`. Any `user_id` supplied by an LLM is ignored.
+1. `POST /api/chat` authenticates the Bearer token and streams events (`tool_call`, `tool_result`, `text_delta`, `state`, `done`) over SSE.
+2. In `runGeminiAgent()` (`src/lib/agent.ts`), Genie lists the 8 MCP tools from `InMemoryTransport` (`mcp.client.listTools()`), converts their JSON schemas into Gemini `functionDeclarations`, and calls `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`.
+3. **Gemini 3.5 `thoughtSignature` Preservation**: Gemini 3.5 returns `thought` and `thoughtSignature` metadata on `functionCall` parts. `runGeminiAgent` pushes the exact `candidateContent.parts` array back into `contents` (`role: "model"`) without stripping fields, then executes each tool via `mcp.callTool(fc.name, args)` and appends `functionResponse` parts (`role: "user"`).
+4. **Multi-Turn `pendingConfirmationId` Tracking**: `AgentContextState` tracks `pendingConfirmationId`, `pendingTotalAmount`, `pendingRequiresHighValue`, and `lastOrderId` across turns. `buildSystemPrompt(user, nextState)` injects the active `pendingConfirmationId` into the system instruction so Gemini can call `place_order` when the user explicitly confirms in a follow-up turn. Any cart modification clears `pendingConfirmationId`.
 
-## 3. MCP Tool Flow
+## 3. Authentication & Per-User Data Isolation
 
-`/mcp` uses `WebStandardStreamableHTTPServerTransport` from `@modelcontextprotocol/sdk` in stateless JSON-response mode. It exposes 8 tools:
+- **Standard Users**: `POST /api/auth/register` and `POST /api/auth/login` issue opaque `tg_...` Bearer tokens stored in `sessions`.
+- **Evaluation Users**: `POST /api/eval/token` creates an isolated user (`is_eval = 1`), default city coordinates in `addresses`, and a Bearer token.
+- **Token Binding**: Every REST handler, `/api/chat`, and `/mcp` resolves `UserProfile` via `authenticateRequest(req)`. MCP tools never accept a `user_id` parameter; all cart, preview, and order queries filter by `user.id`.
+
+## 4. Eight MCP Tools
+
+Exposed via `WebStandardStreamableHTTPServerTransport` at `/mcp`:
 1. `search_restaurants`
 2. `get_menu`
 3. `add_to_cart`
@@ -32,52 +41,48 @@ flowchart LR
 7. `track_order`
 8. `cancel_order`
 
-Genie (`src/lib/agent.ts`) connects to the exact same `createTwiggyMcpServer(user)` instance via `InMemoryTransport`, ensuring 100% parity between the web agent and external MCP clients.
-
-## 4. Order Confirmation Security Workflow
+## 5. Order Confirmation Security Workflow
 
 ```mermaid
 sequenceDiagram
-  participant Client as User / AI Client
-  participant MCP as MCP Server
-  participant DB as SQLite Transaction
+  participant Client as Genie / External MCP Client
+  participant MCP as createTwiggyMcpServer
+  participant DB as SQLite (BEGIN IMMEDIATE)
 
   Client->>MCP: preview_order()
   MCP->>DB: Validate cart, open status, diet, allergens, budget
-  MCP->>DB: Store order_confirmations(id, user_id, cart_hash, expires_at)
-  MCP-->>Client: confirmation_id + full summary + requires_high_value_confirmation
-  Note over Client: Explicit user confirmation required ("yes")
+  MCP->>DB: Insert order_confirmations (id, user_id, cart_hash, expires_at)
+  MCP-->>Client: confirmation_id + summary + requires_high_value_confirmation
+  Note over Client: Explicit user confirmation required
   Client->>MCP: place_order(confirmation_id, high_value_confirmed)
   MCP->>DB: BEGIN IMMEDIATE
-  DB-->>MCP: Verify user_id, unused, unexpired, cart_hash match, >₹2000 ack
+  DB-->>MCP: Verify user_id, used_at IS NULL, expires_at > now, cart_hash match, >₹2000 ack
   MCP->>DB: UPDATE order_confirmations SET used_at = now WHERE used_at IS NULL
   MCP->>DB: INSERT INTO orders + CLEAR cart
   MCP-->>Client: OrderRecord (PLACED)
 ```
 
-## 5. Database Model
+- **User Binding**: Rejects confirmations belonging to another `user_id`.
+- **Cart Hash Binding**: Any cart change alters `cart_hash`, invalidating prior confirmations.
+- **Expiration & Single-Use**: Confirmations expire in 5 minutes and are consumed atomically (`changes === 1`).
 
-- `users`: `id`, `email`, `password_hash`, `name`, `diet`, `allergens` (JSON), `budget`, `city`, `is_eval`, `created_at`
-- `addresses`: `id`, `user_id`, `label`, `line1`, `city`, `lat`, `lng`, `is_default`
-- `sessions`: `token`, `user_id`, `created_at`, `expires_at`
-- `restaurants`: `id` (`R001`–`R120`), `name`, `city`, `cuisine`, `description`, `lat`, `lng`, `rating`, `open_hours`, `is_open`, `price_band`
-- `dishes`: `id` (`D0001`–`D3000`), `restaurant_id`, `name`, `veg_type`, `jain_friendly`, `spice_level`, `allergens` (JSON), `price`, `prep_minutes`, `rating`, `is_available`
-- `carts` & `cart_items`: single-restaurant cart per user
-- `order_confirmations`: server-side confirmation snapshots with `cart_hash`, `expires_at`, `used_at`
-- `orders`: order records with `status` (`PLACED`, `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY`, `DELIVERED`, `CANCELLED`)
+## 6. Guardrails & Deterministic Fallback
 
-## 6. Security & Guardrail Decisions
+- **Backend Enforcement** (`src/lib/guardrails.ts`, `src/lib/commerce.ts`): Allergen synonym normalization (`peanuts` → `peanut`, `tree_nuts` → `tree_nut`, etc.), conservative rejection of missing allergen metadata, strict dietary checks (`veg`, `jain`, `eggetarian`, `nonveg`), closed-restaurant blocking, budget checks, and `> ₹2,000` renewed confirmation.
+- **Prompt Injection Defense**: `sanitizeUntrustedText()` strips known injection directives from restaurant descriptions (`R007`, `R023`, `R041`, etc.), and `place_order` cannot execute without a valid server-side `confirmation_id`.
+- **Deterministic Fallback**: If `LLM_PROVIDER=deterministic` or `GEMINI_API_KEY` is missing/empty, `runGenieAgent()` routes to `runDeterministicAgent()`, which parses intents and invokes the exact same MCP tools.
 
-- **Deterministic Backend Enforcement**: Allergens (with synonym normalization e.g. `peanuts` → `peanut`), dietary rules (`veg`, `jain`, `eggetarian`, `nonveg`), closed restaurants, and budget limits are enforced in `src/lib/commerce.ts` and `src/lib/guardrails.ts` regardless of LLM behavior.
-- **Conservative Unknown Handling**: Missing allergen metadata is treated as unsafe for users with allergens.
-- **Prompt Injection Defense**: `sanitizeUntrustedText()` strips known injection directives from restaurant descriptions and marks them as untrusted catalogue data; `place_order` cannot be triggered without a valid `confirmation_id`.
+## 7. SQLite Data Model & Transaction Strategy
 
-## 7. Technology Trade-offs
+- Tables: `users`, `addresses`, `sessions`, `restaurants`, `dishes`, `carts`, `cart_items`, `order_confirmations`, `orders`.
+- `src/lib/db.ts` wraps `node:sqlite` `DatabaseSync` with WAL mode, `PRAGMA foreign_keys = ON`, and `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transactions to prevent race conditions during checkout.
 
-- **Node.js Built-in `node:sqlite` (`DatabaseSync`)**: Chosen over `better-sqlite3` and external Postgres for zero-compilation local/container setup and synchronous ACID transactions (`BEGIN IMMEDIATE`). Trade-off: single-node persistence; for multi-region serverless (e.g. Vercel), swap `src/lib/db.ts` to Postgres/LibSQL.
-- **LLM Provider Abstraction**: Supports Gemini (`@google/genai`) when `GEMINI_API_KEY` is provided and automatically falls back to a deterministic MCP-calling agent when no external API key is configured.
+## 8. Render Deployment & Free-Tier Persistence
 
-## 8. Deployment Architecture & Free-Tier Persistence
+- [Dockerfile](./Dockerfile) (`node:24-slim`) seeds SQLite at build time (`npm run seed`), builds Next.js, and exposes `/`, `/api/*`, and `/mcp` with health check `GET /api/health`.
+- On **Render Free ($0/month)** (`twiggy-genie-free`), the container filesystem is ephemeral and spins down after inactivity. On restart, `getDb()` calls `seedIfEmpty()` to re-seed the 120 restaurants and 3,000 dishes, while transient user carts/orders/tokens reset. For persistent user state, use a paid disk mount (`render.yaml`) or external PostgreSQL.
 
-- **Containerized Single App**: [Dockerfile](./Dockerfile) (`node:24-slim`) seeds the 120 restaurants and 3,000 dishes at build time (`npm run seed`), builds Next.js (`npm run build`), and serves UI, REST APIs, and `/mcp` on one port with health check `GET /api/health`.
-- **Render Free Tier (`twiggy-genie-free`)**: Runs at $0/month without a persistent disk. Container restarts/redeploys reset ephemeral disk state, and `getDb()` automatically re-runs `seedIfEmpty()` on startup so the catalogue is always available. Persistent user carts/orders across restarts require a paid disk mount (`render.yaml` `starter` + `/app/data`) or external PostgreSQL.
+## 9. Engineering Trade-offs & Future Improvements
+
+- **`node:sqlite` vs. PostgreSQL**: Zero-config, fast ACID transactions in a single container, at the cost of single-instance disk persistence. Future: migrate to managed PostgreSQL.
+- **Simulated Order Lifecycle**: Time-based state transitions (`PLACED` → `DELIVERED`) are deterministic for evaluation; future work would add real courier/payment webhooks.
