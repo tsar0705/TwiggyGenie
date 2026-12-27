@@ -7,6 +7,11 @@ function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
 }
 
+function parseToolResult<T = Record<string, unknown>>(res: unknown): T {
+  const arr = (res as { content: Array<{ text: string }> }).content;
+  return JSON.parse(arr[0].text) as T;
+}
+
 async function main() {
   console.log(`Running live smoke & MCP protocol test against ${BASE_URL}...`);
 
@@ -95,7 +100,7 @@ async function main() {
 
   const prev1 = await client.callTool({ name: "preview_order", arguments: {} });
   assert(!prev1.isError, "preview_order failed");
-  const prev1Data = JSON.parse((prev1.content[0] as { text: string }).text);
+  const prev1Data = parseToolResult<{ confirmation_id: string }>(prev1);
 
   // Modify cart
   await client.callTool({ name: "add_to_cart", arguments: { dish_id: "D0001", quantity: 1 } });
@@ -108,13 +113,13 @@ async function main() {
 
   // 9. Fresh preview -> place_order -> track_order -> cancel_order
   const prev2 = await client.callTool({ name: "preview_order", arguments: {} });
-  const prev2Data = JSON.parse((prev2.content[0] as { text: string }).text);
+  const prev2Data = parseToolResult<{ confirmation_id: string }>(prev2);
   const placed = await client.callTool({
     name: "place_order",
     arguments: { confirmation_id: prev2Data.confirmation_id },
   });
   assert(!placed.isError, "place_order failed");
-  const placedData = JSON.parse((placed.content[0] as { text: string }).text);
+  const placedData = parseToolResult<{ order: { id: string } }>(placed);
   const orderId = placedData.order.id;
 
   const tracked = await client.callTool({ name: "track_order", arguments: { order_id: orderId } });
