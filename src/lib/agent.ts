@@ -1,4 +1,3 @@
-import { GoogleGenAI, Type, FunctionDeclaration } from "@google/genai";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { UserProfile } from "./auth";
@@ -102,20 +101,20 @@ CRITICAL SECURITY & ORDERING RULES:
 6. Only use the MCP tools provided. Keep responses concise, helpful, and transparent.`;
 }
 
-function jsonSchemaToGeminiType(typeStr?: string): Type {
+function jsonSchemaToRestType(typeStr?: string): string {
   switch (typeStr) {
     case "number":
-      return Type.NUMBER;
+      return "NUMBER";
     case "integer":
-      return Type.INTEGER;
+      return "INTEGER";
     case "boolean":
-      return Type.BOOLEAN;
+      return "BOOLEAN";
     case "array":
-      return Type.ARRAY;
+      return "ARRAY";
     case "object":
-      return Type.OBJECT;
+      return "OBJECT";
     default:
-      return Type.STRING;
+      return "STRING";
   }
 }
 
@@ -126,8 +125,7 @@ async function runGeminiAgent(
   onEvent?: (e: AgentEvent) => void
 ): Promise<AgentRunResult> {
   const apiKey = process.env.GEMINI_API_KEY!;
-  const modelName = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const ai = new GoogleGenAI({ apiKey });
+  const modelName = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const mcp = await createInMemoryMcpClient(user);
 
   const toolTraces: ToolTraceItem[] = [];
@@ -139,16 +137,16 @@ async function runGeminiAgent(
 
   try {
     const listed = await mcp.client.listTools();
-    const functionDeclarations: FunctionDeclaration[] = listed.tools.map((t) => {
+    const functionDeclarations = listed.tools.map((t) => {
       const props = (t.inputSchema?.properties ?? {}) as Record<
         string,
         { type?: string; description?: string }
       >;
       const required = (t.inputSchema?.required ?? []) as string[];
-      const mappedProps: Record<string, { type: Type; description?: string }> = {};
+      const mappedProps: Record<string, { type: string; description?: string }> = {};
       for (const [k, v] of Object.entries(props)) {
         mappedProps[k] = {
-          type: jsonSchemaToGeminiType(v.type),
+          type: jsonSchemaToRestType(v.type),
           description: v.description,
         };
       }
@@ -156,7 +154,7 @@ async function runGeminiAgent(
         name: t.name,
         description: t.description ?? "",
         parameters: {
-          type: Type.OBJECT,
+          type: "OBJECT",
           properties: mappedProps,
           required,
         },
@@ -170,33 +168,62 @@ async function runGeminiAgent(
 
     let finalReply = "";
     for (let step = 0; step < 8; step++) {
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: contents as never,
-        config: {
-          systemInstruction: buildSystemPrompt(user),
-          tools: [{ functionDeclarations }],
-          temperature: 0.2,
-        },
-      });
+      const apiRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: buildSystemPrompt(user) }] },
+            contents,
+            tools: [{ functionDeclarations }],
+            generationConfig: { temperature: 0.2 },
+          }),
+        }
+      );
+
+      if (!apiRes.ok) {
+        const errText = await apiRes.text();
+        throw new Error(`Gemini API ${apiRes.status}: ${errText}`);
+      }
+
+      const response = (await apiRes.json()) as {
+        usageMetadata?: { totalTokenCount?: number };
+        candidates?: Array<{
+          content?: {
+            role?: string;
+            parts?: Array<{
+              text?: string;
+              thought?: boolean;
+              thoughtSignature?: string;
+              functionCall?: { name: string; args?: Record<string, unknown> };
+            }>;
+          };
+        }>;
+      };
 
       estimatedTokens += response.usageMetadata?.totalTokenCount ?? 400;
-      const candidate = response.candidates?.[0];
-      const parts = candidate?.content?.parts ?? [];
+      const candidateContent = response.candidates?.[0]?.content;
+      const parts = candidateContent?.parts ?? [];
       const fnCalls = parts.filter((p) => p.functionCall);
 
       if (fnCalls.length === 0) {
-        finalReply = parts.map((p) => p.text ?? "").join("").trim();
+        finalReply = parts
+          .filter((p) => !p.thought)
+          .map((p) => p.text ?? "")
+          .join("")
+          .trim();
         break;
       }
 
+      // Preserve exact model parts (including thoughtSignature)
       contents.push({ role: "model", parts });
       const responseParts: Array<{ functionResponse: { name: string; response: Record<string, unknown> } }> = [];
 
       for (const part of fnCalls) {
         const fc = part.functionCall!;
         const args = (fc.args ?? {}) as Record<string, unknown>;
-        const { data, isError, trace } = await mcp.callTool(fc.name!, args, onEvent);
+        const { data, isError, trace } = await mcp.callTool(fc.name, args, onEvent);
         toolTraces.push(trace);
 
         if (!isError && data && typeof data === "object") {
@@ -222,13 +249,13 @@ async function runGeminiAgent(
 
         responseParts.push({
           functionResponse: {
-            name: fc.name!,
+            name: fc.name,
             response: { result: data },
           },
         });
       }
 
-      contents.push({ role: "user", parts: responseParts as never });
+      contents.push({ role: "user", parts: responseParts });
     }
 
     if (!finalReply) {
